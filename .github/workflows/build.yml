@@ -19,7 +19,7 @@ jobs:
             artifact_name: zlt-optimizer-windows
             out_name: zlt-optimizer-windows
             file_path: dist/zlt-optimizer-windows.exe
-          - os: macos-latest
+          - os: macos-15
             artifact_name: zlt-optimizer-macos
             out_name: zlt-optimizer-macos
             file_path: dist/zlt-optimizer-macos
