@@ -60,14 +60,6 @@ When prompted, enter your:
 
 ---
 
-## How to Publish This on GitHub (Beginner Guide)
-
-1. Create a free account at [github.com](https://github.com).
-2. Click **New repository** (e.g., `zlt-modem-optimizer`) and set it to **Public**.
-3. Upload the files from this folder (including `.github/workflows/build.yml`).
-4. To automatically build the **Windows `.exe`** and **macOS binary** in the cloud:
-   - Go to **Actions** tab → click **Build Binaries** → **Run workflow**, OR push a tag named `v1.0.0`.
-   - GitHub will compile both binaries and attach them automatically (or publish them under **Releases** when you push a `v*` tag).
 
 ---
 
