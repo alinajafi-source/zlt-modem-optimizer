@@ -1,0 +1,54 @@
+name: Build Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: zlt-optimizer-windows
+            out_name: zlt-optimizer-windows
+            file_path: dist/zlt-optimizer-windows.exe
+          - os: macos-latest
+            artifact_name: zlt-optimizer-macos
+            out_name: zlt-optimizer-macos
+            file_path: dist/zlt-optimizer-macos
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Build single-file binary
+        run: pyinstaller --onefile --name "${{ matrix.out_name }}" zlt_optimizer.py
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.file_path }}
+
+      - name: Attach binary to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.file_path }}
