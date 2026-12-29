@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import getpass
 import hashlib
+import itertools
 import json
 import os
 import secrets
@@ -112,8 +113,11 @@ def parse_bandwidth_total(bw_str: str) -> float:
     return total
 
 
+TDD_BANDS = {38, 39, 40, 41, 42, 43}
+
+
 def earfcn_to_band(earfcn: int) -> Optional[int]:
-    """Map common LTE EARFCNs to E-UTRA band numbers."""
+    """Map global LTE EARFCNs to E-UTRA band numbers."""
     ranges = [
         (0, 599, 1),
         (600, 1199, 2),
@@ -122,13 +126,21 @@ def earfcn_to_band(earfcn: int) -> Optional[int]:
         (2400, 2649, 5),
         (2750, 3449, 7),
         (3450, 3799, 8),
+        (5010, 5179, 12),
+        (5180, 5279, 13),
+        (5730, 5849, 17),
         (6150, 6449, 20),
+        (8040, 8689, 25),
+        (8690, 9039, 26),
         (9210, 9659, 28),
+        (9920, 10359, 32),
         (37750, 38249, 38),
+        (38250, 38649, 39),
         (38650, 39649, 40),
         (39650, 41589, 41),
         (41590, 43589, 42),
         (43590, 45589, 43),
+        (66436, 67335, 66),
     ]
     for lo, hi, band in ranges:
         if lo <= earfcn <= hi:
@@ -289,22 +301,32 @@ class RouterClient:
             "sinr_5g": str(resp.get("SINR_5G") or "-"),
         }
 
-    def get_neighbors(self, scans: int = 12, interval: float = 1.0) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    def get_neighbors(
+        self, scans: int = 40, interval: float = 1.0
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
         lte_seen: Dict[Tuple[str, str], Dict[str, Any]] = {}
         nr_seen: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        distinct_states = set()
 
         for i in range(scans):
-            clear_line(f"  Scanning neighbors ({i + 1}/{scans})...")
             resp = self._post({"cmd": CMD_GET_NEIGHBOR_INFO, "method": "GET"})
-            self._merge_neighbors(lte_seen, str(resp.get("lte_info") or ""))
-            self._merge_neighbors(nr_seen, str(resp.get("nr_info") or ""))
+            lte_raw = str(resp.get("lte_info") or "")
+            nr_raw = str(resp.get("nr_info") or "")
+            distinct_states.add((lte_raw, nr_raw))
+            self._merge_neighbors(lte_seen, lte_raw)
+            self._merge_neighbors(nr_seen, nr_raw)
+            clear_line(
+                f"  Scanning neighbors ({i + 1}/{scans}) — "
+                f"{len(lte_seen)} 4G / {len(nr_seen)} 5G cells, "
+                f"{len(distinct_states)} scan cycles..."
+            )
             if i + 1 < scans:
                 time.sleep(interval)
         print()
 
-        lte_list = sorted(lte_seen.values(), key=lambda c: (c["max_sinr"], c["max_rsrp"]), reverse=True)
-        nr_list = sorted(nr_seen.values(), key=lambda c: (c["max_sinr"], c["max_rsrp"]), reverse=True)
-        return lte_list, nr_list
+        lte_list = sorted(lte_seen.values(), key=lambda c: (c["max_sinr"], c["max_rsrp"], c["count"]), reverse=True)
+        nr_list = sorted(nr_seen.values(), key=lambda c: (c["max_sinr"], c["max_rsrp"], c["count"]), reverse=True)
+        return lte_list, nr_list, len(distinct_states)
 
     @staticmethod
     def _merge_neighbors(bucket: Dict[Tuple[str, str], Dict[str, Any]], raw: str) -> None:
@@ -423,11 +445,14 @@ def capture_baseline(client: RouterClient) -> Dict[str, Any]:
     baseline = {
         "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "network_mode": str(nm.get("networkMode") or "1C").upper(),
+        "display_mode": str(nm.get("display_mode") or "1C").upper(),
         "band_4g_switch": str(bl.get("band_4g_switch") or "0") == "1",
         "band_4g_mask": str(bl.get("band_4g_mask") or ""),
         "band_4g_list": hex_to_bands(str(bl.get("band_4g_mask") or "")),
+        "supported_bands_4g": hex_to_bands(str(bl.get("all_band_4g") or "")),
         "band_5g_switch": str(bl.get("band_5g_switch") or "0") == "1",
         "band_5g_mask": str(bl.get("band_5g_mask") or ""),
+        "supported_bands_5g": hex_to_bands(str(bl.get("all_band_5g") or "")),
         "lte_lock_sw": str(cl.get("lte_lock_sw") or "0") == "1",
         "lte_lock_freq": str(cl.get("lte_lock_freq") or ""),
         "lte_lock_pci": str(cl.get("lte_lock_pci") or ""),
@@ -503,67 +528,117 @@ def score_runs(runs: List[Dict[str, str]]) -> Tuple[float, Optional[float], Opti
 def build_candidates(
     baseline: Dict[str, Any],
     neighbors_4g: List[Dict[str, Any]],
+    neighbors_5g: Optional[List[Dict[str, Any]]] = None,
     include_cell_locks: bool = True,
+    full_scan: bool = False,
 ) -> List[ConfigCandidate]:
-    # Detect which LTE bands are actually in play from current signal + neighbor scan
-    active_bands = set()
+    """Generate router-aware mode, band-lock, and cell-lock permutations for any SIM/carrier."""
+    neighbors_5g = neighbors_5g or []
+    supported_4g = set(baseline.get("supported_bands_4g") or [])
+
+    def is_supported(band: int) -> bool:
+        return not supported_4g or band in supported_4g
+
+    # Discover bands actively used right now or seen in neighbor scans
+    detected_bands = set()
     for part in str(baseline["signal"].get("band", "")).split("+"):
-        if part.strip().isdigit():
-            active_bands.add(int(part.strip()))
+        if part.strip().isdigit() and is_supported(int(part.strip())):
+            detected_bands.add(int(part.strip()))
     for n in neighbors_4g:
         try:
             b = earfcn_to_band(int(n["earfcn"]))
-            if b:
-                active_bands.add(b)
+            if b and is_supported(b):
+                detected_bands.add(b)
         except ValueError:
             pass
-    # Always include the common core bands if fewer than 3 were detected
-    for fallback in (1, 3, 7):
-        if len(active_bands) < 3:
-            active_bands.add(fallback)
-    top_bands = sorted(active_bands)[:3]
 
-    candidates: List[ConfigCandidate] = [
-        ConfigCandidate("4G Only (unlocked)", "4", False),
-        ConfigCandidate("4G FDD Only (unlocked)", "20", False),
-    ]
+    # If few bands were detected, supplement with common router-supported FDD bands
+    if len(detected_bands) < 3:
+        for fallback in (1, 3, 7, 20, 28, 8, 5):
+            if is_supported(fallback):
+                detected_bands.add(fallback)
+            if len(detected_bands) >= 3:
+                break
 
-    # Single-band locks
-    for b in top_bands:
-        candidates.append(ConfigCandidate(f"4G Only + Band {b}", "4", True, [b]))
+    core_bands = sorted(detected_bands)
+    has_tdd_support = bool(supported_4g & TDD_BANDS) if supported_4g else False
+    has_5g_signal = bool(neighbors_5g) or (
+        safe_float(baseline["signal"].get("rsrp_5g")) is not None
+    )
 
-    # 2-band combinations
-    for i in range(len(top_bands)):
-        for j in range(i + 1, len(top_bands)):
-            pair = [top_bands[i], top_bands[j]]
-            label = "+".join(str(x) for x in pair)
-            candidates.append(ConfigCandidate(f"4G Only + Band {label}", "4", True, pair))
+    seen_keys = set()
+    candidates: List[ConfigCandidate] = []
 
-    # 3-band combination
-    if len(top_bands) == 3:
-        label = "+".join(str(x) for x in top_bands)
-        candidates.append(ConfigCandidate(f"4G Only + Band {label}", "4", True, list(top_bands)))
+    def add_candidate(cfg: ConfigCandidate) -> None:
+        key = (
+            cfg.mode_hex.upper(),
+            cfg.band_lock_enabled,
+            tuple(sorted(cfg.bands_4g)) if cfg.band_lock_enabled else (),
+            cfg.cell_lock_enabled,
+            cfg.cell_earfcn if cfg.cell_lock_enabled else "",
+            cfg.cell_pci if cfg.cell_lock_enabled else "",
+        )
+        if key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append(cfg)
 
-    # Optional cell-lock candidate on the single strongest neighbor cell
+    # 1. Unlocked Network Mode tests
+    add_candidate(ConfigCandidate("4G Only (unlocked)", "4", False))
+    add_candidate(ConfigCandidate("4G FDD Only (unlocked)", "20", False))
+    if has_tdd_support:
+        add_candidate(ConfigCandidate("4G TDD Only (unlocked)", "40", False))
+    if has_5g_signal:
+        add_candidate(ConfigCandidate("5G (SA+NSA)/4G (unlocked)", "1C", False))
+        add_candidate(ConfigCandidate("5G NSA Only (unlocked)", "C", False))
+        add_candidate(ConfigCandidate("5G SA Only (unlocked)", "10", False))
+
+    # 2. Single-band locks for all detected bands (no artificial 3-band cap)
+    for b in core_bands:
+        add_candidate(ConfigCandidate(f"4G Only + Band {b}", "4", True, [b]))
+
+    # 3. Multi-band combinations of detected bands (pairs, triples, and full set)
+    # Limit pair/triple expansion to top 5 detected bands to keep runtime practical
+    combo_pool = core_bands[:5]
+    for r in (2, 3):
+        if len(combo_pool) >= r:
+            for combo in itertools.combinations(combo_pool, r):
+                label = "+".join(str(x) for x in combo)
+                add_candidate(ConfigCandidate(f"4G Only + Band {label}", "4", True, list(combo)))
+    if len(core_bands) >= 4:
+        label = "+".join(str(x) for x in core_bands)
+        add_candidate(ConfigCandidate(f"4G Only + Band {label}", "4", True, list(core_bands)))
+
+    # 4. Full scan mode: also test all other router-supported bands (FDD + TDD)
+    if full_scan and supported_4g:
+        extra_bands = sorted(supported_4g - set(core_bands))
+        for b in extra_bands:
+            add_candidate(ConfigCandidate(f"4G Only + Band {b}", "4", True, [b]))
+        supported_tdd = sorted(supported_4g & TDD_BANDS)
+        if len(supported_tdd) >= 2:
+            label = "+".join(str(x) for x in supported_tdd)
+            add_candidate(ConfigCandidate(f"4G Only + TDD ({label})", "4", True, supported_tdd))
+
+    # 5. Cell Lock tests on the top 3 distinct neighbor cells
     if include_cell_locks and neighbors_4g:
-        best_n = neighbors_4g[0]
-        try:
-            n_band = earfcn_to_band(int(best_n["earfcn"]))
-        except ValueError:
-            n_band = None
-        if n_band:
-            lock_bands = sorted(set([n_band] + ([b for b in top_bands if b != n_band][:1])))
-            candidates.append(
-                ConfigCandidate(
-                    f"4G Only + Band {'+'.join(map(str, lock_bands))} + Lock {best_n['earfcn']}/{best_n['pci']}",
-                    "4",
-                    True,
-                    lock_bands,
-                    cell_lock_enabled=True,
-                    cell_earfcn=best_n["earfcn"],
-                    cell_pci=best_n["pci"],
+        for n in neighbors_4g[:3]:
+            try:
+                n_band = earfcn_to_band(int(n["earfcn"]))
+            except ValueError:
+                n_band = None
+            if n_band and is_supported(n_band):
+                partner = [b for b in core_bands if b != n_band][:1]
+                lock_bands = sorted(set([n_band] + partner))
+                add_candidate(
+                    ConfigCandidate(
+                        f"4G Only + B{'+'.join(map(str, lock_bands))} + Lock {n['earfcn']}/{n['pci']}",
+                        "4",
+                        True,
+                        lock_bands,
+                        cell_lock_enabled=True,
+                        cell_earfcn=n["earfcn"],
+                        cell_pci=n["pci"],
+                    )
                 )
-            )
 
     return candidates
 
@@ -685,26 +760,43 @@ def main() -> int:
         )
         print_live_signal(baseline["signal"])
 
-        print("\nScanning neighboring cells...")
-        neighbors_4g, neighbors_5g = client.get_neighbors(scans=12, interval=1.0)
+        print(
+            f"  Supported 4G bands: {baseline['supported_bands_4g'] or 'unknown'} | "
+            f"Supported 5G bands: {baseline['supported_bands_5g'] or 'none'}"
+        )
+
+        scan_str = input("\nNeighbor scan duration in seconds (40 recommended ~4 modem cycles) [40]: ").strip()
+        scan_count = int(scan_str) if scan_str.isdigit() and 5 <= int(scan_str) <= 120 else 40
+        print(f"\nScanning neighboring cells ({scan_count}s)...")
+        neighbors_4g, neighbors_5g, scan_cycles = client.get_neighbors(scans=scan_count, interval=1.0)
+        print(f"  Captured {scan_cycles} distinct modem scan cycle(s).")
         if neighbors_4g:
             print("  Top 4G neighbors seen:")
-            for n in neighbors_4g[:5]:
+            for n in neighbors_4g[:8]:
                 b = earfcn_to_band(int(n["earfcn"])) if n["earfcn"].isdigit() else None
                 b_txt = f"B{b}" if b else "?"
                 print(
                     f"    EARFCN {n['earfcn']} ({b_txt}) / PCI {n['pci']} | "
-                    f"RSRP {fmt_num(n['max_rsrp'])} | RSRQ {fmt_num(n['max_rsrq'])} | SINR {fmt_num(n['max_sinr'])}"
+                    f"RSRP {fmt_num(n['max_rsrp'])} | RSRQ {fmt_num(n['max_rsrq'])} | "
+                    f"SINR {fmt_num(n['max_sinr'])} | seen {n['count']}x"
                 )
         else:
             print("  No 4G neighbor cells reported.")
         print(f"  5G neighbors reported: {len(neighbors_5g)}")
 
-        include_cell = input("\nInclude optional Cell Lock test on best neighbor? [Y/n]: ").strip().lower() != "n"
+        mode_choice = input("\nScan mode — [Q]uick (detected bands) or [F]ull (all router-supported bands)? [Q/f]: ").strip().lower()
+        full_scan = mode_choice == "f"
+        include_cell = input("Include Cell Lock tests on top 3 neighbors? [Y/n]: ").strip().lower() != "n"
         research_str = input("Re-searches per config (2 recommended for carrier aggregation) [2]: ").strip()
         research_times = int(research_str) if research_str.isdigit() and 1 <= int(research_str) <= 5 else 2
 
-        candidates = build_candidates(baseline, neighbors_4g, include_cell_locks=include_cell)
+        candidates = build_candidates(
+            baseline,
+            neighbors_4g,
+            neighbors_5g=neighbors_5g,
+            include_cell_locks=include_cell,
+            full_scan=full_scan,
+        )
         print(f"\nTesting {len(candidates)} configurations ({research_times} re-search each)...\n")
 
         results: List[TestResult] = []
